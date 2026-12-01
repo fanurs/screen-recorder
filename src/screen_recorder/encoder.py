@@ -9,7 +9,11 @@ system install is required. Two codecs are supported: software ``libx264``
 
 from __future__ import annotations
 
+import os
 import subprocess
+import tempfile
+from contextlib import contextmanager
+from pathlib import Path
 from dataclasses import dataclass
 
 import imageio_ffmpeg
@@ -144,6 +148,8 @@ class FfmpegEncoder:
                 proc.stdin.close()
         except BrokenPipeError:
             pass
+        # communicate() tries to flush stdin again if it still references the closed pipe.
+        proc.stdin = None
         _, stderr = proc.communicate()
         if proc.returncode not in (0, None):
             return (stderr or b"").decode(errors="replace")
@@ -157,20 +163,72 @@ def remux_to_mp4(src_mkv: str, dst_mp4: str) -> str | None:
     near-instant. Returns FFmpeg's error text on failure, else None.
     """
     try:
-        proc = subprocess.run(
-            [
-                ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-y",
-                "-i", src_mkv,
-                "-c", "copy",
-                "-movflags", "+faststart",
-                dst_mp4,
-            ],
-            capture_output=True,
-            timeout=120,
-            creationflags=_NO_WINDOW,
-        )
-        if proc.returncode != 0:
-            return (proc.stderr or b"").decode(errors="replace")
+        _write_media(["-i", src_mkv, "-c", "copy", "-movflags", "+faststart"], Path(dst_mp4))
         return None
     except Exception as exc:  # noqa: BLE001
         return str(exc)
+
+
+@contextmanager
+def _pending_file(destination: Path):
+    """Publish a completed output in one same-volume rename."""
+    fd, name = tempfile.mkstemp(prefix=".screenrec-", suffix=destination.suffix,
+                                 dir=destination.parent)
+    os.close(fd)
+    pending = Path(name)
+    try:
+        yield pending
+        os.replace(pending, destination)
+    finally:
+        pending.unlink(missing_ok=True)
+
+
+def _write_media(args: list[str], destination: Path) -> None:
+    with _pending_file(destination) as pending:
+        proc = subprocess.run(
+            [ffmpeg_exe(), "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+             *args, str(pending)], capture_output=True, creationflags=_NO_WINDOW,
+        )
+        if proc.returncode or not pending.stat().st_size:
+            detail = proc.stderr.decode(errors="replace").strip()
+            raise RuntimeError(detail or "FFmpeg did not produce an output file.")
+
+
+def render_wav(sources: list[Path], destination: Path, samples: int) -> None:
+    """Apply each device's packet timestamps before downmixing to stereo PCM."""
+    args = ["-copyts"]
+    filters = []
+    for i, path in enumerate(sources):
+        args += ["-i", str(path)]
+        # first_pts inserts leading silence. Correct slow clock drift continuously
+        # and preserve timestamp gaps caused by silence or a device discontinuity.
+        filters.append(
+            f"[{i}:a]aresample=48000:async=100:min_comp=0.001:min_hard_comp=0.025:"
+            f"first_pts=0,aformat=channel_layouts=stereo,apad,atrim=end_sample={samples}[a{i}]"
+        )
+    if not sources:
+        # Some loopback endpoints deliver zero packets for an entirely quiet take.
+        args += ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"]
+        mixed = "[0:a]"
+    elif len(sources) == 1:
+        mixed = "[a0]"
+    else:
+        filters.append("[a0][a1]amix=inputs=2:normalize=1:dropout_transition=0[mix]")
+        mixed = "[mix]"
+    filters.append(f"{mixed}apad,atrim=end_sample={samples}[out]")
+    args += ["-filter_complex", ";".join(filters), "-map", "[out]",
+             "-c:a", "pcm_s24le", "-rf64", "auto"]
+    _write_media(args, destination)
+
+
+def merge_to_mp4(video: Path, audio: Path, output: Path, lossless: bool = False) -> None:
+    if output.suffix.lower() != ".mp4":
+        raise ValueError("Choose an .mp4 output file.")
+    for source in (video, audio):
+        if not source.is_file():
+            raise FileNotFoundError(source)
+        if source.resolve() == output.resolve() or (output.exists() and source.samefile(output)):
+            raise ValueError("Choose a new output path for the merged video.")
+    codec = ["-c:a", "alac"] if lossless else ["-c:a", "aac", "-b:a", "256k"]
+    _write_media(["-i", str(video), "-i", str(audio), "-map", "0:v:0", "-map", "1:a:0",
+                  "-c:v", "copy", *codec, "-movflags", "+faststart"], output)

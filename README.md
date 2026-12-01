@@ -10,6 +10,12 @@ A Windows GUI screen recorder built in Python.
 - Live **estimated bitrate / file size** before you hit record.
 - Remembers your last-used settings.
 
+## Audio and merged recordings
+
+Select **Computer sound**, **Microphone**, or both before pressing Record. The meters show each source's level during capture. Computer sound follows the default Windows playback endpoint, including headphones. The microphone uses the default input endpoint.
+
+Enabling either source saves a matching 48 kHz stereo WAV beside the video. Selecting both mixes them into that WAV. Leaving both off saves only the video. **Merge video and WAV to MP4…** opens a saved pair and exports a new MP4. Video is stream-copied. Choose AAC for sharing or lossless ALAC to preserve the WAV audio samples.
+
 ## Run from source (development)
 
 ```powershell

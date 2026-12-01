@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import math
 import os
 import subprocess
 from collections.abc import Callable
+from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QThread, QTimer, Slot
 from PySide6.QtGui import QGuiApplication, QIcon
 from PySide6.QtWidgets import (
     QButtonGroup,
@@ -19,6 +21,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMessageBox,
+    QProgressBar,
     QPushButton,
     QSlider,
     QVBoxLayout,
@@ -28,11 +31,11 @@ from PySide6.QtWidgets import (
 from . import estimate
 from .assets import icon_path
 from .config import Config, sanitize_base
-from .encoder import nvenc_usable
+from .encoder import merge_to_mp4, nvenc_usable
 from .monitor_flash import MonitorFlash
 from .monitors import Monitor, list_monitors
 from .processing import Rect
-from .recorder import RecordSettings, Recorder, planned_output_size
+from .recorder import RecordSettings, Recorder, Stats, planned_output_size
 from .region import RegionSelector
 from .region_border import RegionBorder
 from .windows_enum import list_windows
@@ -110,6 +113,20 @@ def _card(title: str) -> tuple[QFrame, QVBoxLayout]:
     return frame, outer
 
 
+class FileJob(QThread):
+    def __init__(self, operation, parent):
+        super().__init__(parent)
+        self.operation = operation
+        self.result = None
+        self.error = ""
+
+    def run(self):
+        try:
+            self.result = self.operation()
+        except Exception as exc:
+            self.error = str(exc) or type(exc).__name__
+
+
 class MainWindow(QWidget):
     def __init__(
         self,
@@ -138,6 +155,9 @@ class MainWindow(QWidget):
         self._region_selector: RegionSelector | None = None
         self._region_border: RegionBorder | None = None
         self._last_saved_path: str | None = None
+        self._last_audio_path: str | None = None
+        self._job: FileJob | None = None
+        self._closing = False
         self._nvenc = nvenc_usable() if nvenc is None else nvenc
         self._monitors: list[Monitor] = monitors if monitors is not None else list_monitors()
         self._monitor_flash = MonitorFlash()
@@ -315,6 +335,28 @@ class MainWindow(QWidget):
 
         root.addWidget(out_card)
 
+        audio_rows = QGridLayout()
+        self._audio_rows = {}
+        for row, label in enumerate(("Computer sound", "Microphone")):
+            checkbox = QCheckBox(label)
+            meter = QProgressBar()
+            meter.setRange(0, 60)  # dBFS, -60 to 0
+            meter.setTextVisible(False)
+            meter.setFixedHeight(9)
+            meter.setValue(0)
+            meter.setAccessibleName(f"{label} level")
+            meter.setStyleSheet("QProgressBar {background:#353b45; border:0;}"
+                                "QProgressBar::chunk {background:#55c48e;}")
+            status = QLabel("Off")
+            status.setMinimumWidth(80)
+            self._audio_rows[label] = (checkbox, meter, status)
+            audio_rows.addWidget(checkbox, row, 0)
+            audio_rows.addWidget(meter, row, 1)
+            audio_rows.addWidget(status, row, 2)
+            checkbox.toggled.connect(self._audio_selection_changed)
+        audio_rows.setColumnStretch(1, 1)
+        out.addLayout(audio_rows)
+
         # ---- Controls ----
         self._record_btn = QPushButton("● Start recording")
         self._record_btn.setObjectName("record")
@@ -343,6 +385,11 @@ class MainWindow(QWidget):
         self._open_row_widget.setVisible(False)
         root.addWidget(self._open_row_widget)
 
+        self._merge_btn = QPushButton("Merge video and WAV to MP4…")
+        self._merge_btn.setObjectName("secondary")
+        self._merge_btn.clicked.connect(self._merge_recording)
+        root.addWidget(self._merge_btn)
+
         self._on_mode_changed()
 
     # ------------------------------------------------------------------ config
@@ -358,6 +405,8 @@ class MainWindow(QWidget):
             i = self._enc_combo.findData(True)
             if i >= 0:
                 self._enc_combo.setCurrentIndex(i)
+        self._audio_rows["Computer sound"][0].setChecked(c.computer_audio)
+        self._audio_rows["Microphone"][0].setChecked(c.microphone)
         self._timestamp_cb.setChecked(c.append_timestamp)
         self._name_edit.setText(c.base_name)
         self._ext_label.setText(f".{c.container}")
@@ -365,6 +414,8 @@ class MainWindow(QWidget):
 
     def _capture_config(self) -> Config:
         """Snapshot the current control values into a Config for persistence."""
+        self._config.computer_audio = self._audio_rows["Computer sound"][0].isChecked()
+        self._config.microphone = self._audio_rows["Microphone"][0].isChecked()
         self._config.resolution = self._res_combo.currentData()
         self._config.fps = self._fps_slider.value()
         self._config.crf = self._crf_slider.value()
@@ -388,8 +439,7 @@ class MainWindow(QWidget):
     def _resolve_output_path(self) -> str:
         """The path this recording will be written to."""
         # Make sure the live edit value (not just the saved one) is used.
-        self._config.base_name = sanitize_base(self._name_edit.text())
-        return self._config.next_output_path()
+        return self._capture_config().next_output_path()
 
     # ------------------------------------------------------------- population
     def _populate_windows(self) -> None:
@@ -467,7 +517,10 @@ class MainWindow(QWidget):
         region = self._region if self._mode() == "region" else None
         out_w, out_h = planned_output_size(src_w, src_h, region, target_h)
         est = estimate.estimate(out_w, out_h, fps, crf)
-        self._estimate_label.setText(f"{out_w}×{out_h} @ {fps} Hz   →   {est.summary()}")
+        audio_size = "   + WAV 17.3 MB/min" if any(
+            box.isChecked() for box, _, _ in self._audio_rows.values()
+        ) else ""
+        self._estimate_label.setText(f"{out_w}×{out_h} @ {fps} Hz   →   {est.summary()}{audio_size}")
 
     # ----------------------------------------------------------------- region
     def _select_region(self) -> None:
@@ -556,11 +609,12 @@ class MainWindow(QWidget):
         # With timestamping on, next_output_path() already returned a
         # collision-free path. With it off, the path can collide — confirm
         # before silently clobbering an existing recording.
-        if not self._config.append_timestamp and os.path.exists(output_path):
+        collisions = [p for p in self._config.output_files(output_path) if os.path.exists(p)]
+        if collisions:
             reply = QMessageBox.question(
                 self,
                 "Overwrite existing file?",
-                f"{output_path}\nalready exists. Overwrite it?",
+                "Overwrite the following existing files?\n" + "\n".join(collisions),
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No,
             )
@@ -578,9 +632,11 @@ class MainWindow(QWidget):
             crf=self._crf_slider.value(),
             use_nvenc=bool(self._enc_combo.currentData()),
             output_path=output_path,
+            computer_audio=self._config.computer_audio,
+            microphone=self._config.microphone,
         )
-        self._recorder = self._recorder_factory(settings)
         try:
+            self._recorder = self._recorder_factory(settings)
             self._recorder.start()
         except Exception as exc:  # noqa: BLE001
             self._recorder = None
@@ -602,7 +658,15 @@ class MainWindow(QWidget):
         self._stats_timer.stop()
         if self._recorder is None:
             return
-        stats = self._recorder.stop()
+        rec = self._recorder
+        if rec.settings.computer_audio or rec.settings.microphone:
+            rec.request_stop()
+            self._clear_region_border()
+            self._run_file_job("Saving video and audio…", rec.stop)
+        else:
+            self._recording_saved(rec.stop())
+
+    def _recording_saved(self, stats: Stats) -> None:
         path = self._recorder.settings.output_path  # may be updated by remux fallback
         self._recorder = None
         self._record_btn.setText("● Start recording")
@@ -610,17 +674,21 @@ class MainWindow(QWidget):
         self._set_controls_enabled(True)
         self._clear_region_border()   # border goes away when recording stops
 
+        self._audio_selection_changed()
         if stats.error:
             QMessageBox.critical(self, "Recording error", stats.error)
             self._stats_label.setText("Error during recording.")
             return
 
         self._last_saved_path = path
+        self._last_audio_path = stats.audio_path
         size_mb = os.path.getsize(path) / 1_000_000 if os.path.exists(path) else 0
         self._stats_label.setText(
             f"Saved · {stats.encoded} frames · {stats.dropped} dropped · "
             f"{stats.measured_fps:.1f} Hz avg · {size_mb:.1f} MB"
         )
+        if stats.audio_path:
+            self._stats_label.setText(self._stats_label.text() + f" · {Path(stats.audio_path).name}")
         self._open_row_widget.setVisible(True)
         if stats.notice:
             QMessageBox.information(self, "Note", stats.notice)
@@ -628,6 +696,16 @@ class MainWindow(QWidget):
     def _update_stats(self) -> None:
         if self._recorder is None:
             return
+        if self._recorder.settings.computer_audio or self._recorder.settings.microphone:
+            for label, value in self._recorder.audio_meters().items():
+                box, meter, state = self._audio_rows[label]
+                db = 20 * math.log10(max(0.001, value.peak))
+                meter.setValue(round(60 + db) if not value.error else 0)
+                activity = "Unavailable" if value.error else ("Signal" if db > -60 else "Quiet")
+                name = state.fontMetrics().elidedText(value.device, Qt.TextElideMode.ElideRight, 120)
+                state.setText(f"{activity} · {name}")
+                state.setToolTip(value.error or value.device)
+                box.setToolTip(value.error or value.device)
         stats = self._recorder.stats
         if stats.error:
             self._stop_recording()
@@ -636,6 +714,67 @@ class MainWindow(QWidget):
             f"● REC   {stats.elapsed:5.1f}s    {stats.measured_fps:4.1f} Hz    "
             f"encoded {stats.encoded}    dropped {stats.dropped}"
         )
+
+    def _audio_selection_changed(self):
+        for box, meter, state in self._audio_rows.values():
+            meter.setValue(0)
+            state.setText("Selected" if box.isChecked() else "Off")
+            state.setToolTip("")
+            box.setToolTip("")
+        self._refresh_estimate()
+
+    def _merge_recording(self):
+        video, _ = QFileDialog.getOpenFileName(
+            self, "Video to merge", self._last_saved_path or self._config.output_dir,
+            "Recorded video (*.mp4 *.mkv)")
+        if not video:
+            return
+        suggestion = Path(video).with_suffix(".wav")
+        if video == self._last_saved_path and self._last_audio_path:
+            suggestion = Path(self._last_audio_path)
+        audio, _ = QFileDialog.getOpenFileName(self, "Audio to merge", str(suggestion),
+                                               "Wave audio (*.wav)")
+        if not audio:
+            return
+        default = Path(video).with_stem(Path(video).stem + "-merged").with_suffix(".mp4")
+        output, mode = QFileDialog.getSaveFileName(
+            self, "Save merged MP4", str(default),
+            "MP4 with AAC audio (*.mp4);;MP4 with lossless ALAC audio (*.mp4)")
+        if not output:
+            return
+
+        def merge():
+            merge_to_mp4(Path(video), Path(audio), Path(output), lossless="ALAC" in mode)
+            return output
+
+        self._run_file_job("Merging video and audio…", merge)
+
+    def _run_file_job(self, message, operation):
+        self._stats_label.setText(message)
+        self._record_btn.setEnabled(False)
+        self._set_controls_enabled(False)
+        self._job = FileJob(operation, self)
+        self._job.finished.connect(self._file_job_done)
+        self._job.start()
+
+    @Slot()
+    def _file_job_done(self):
+        job, self._job = self._job, None
+        self._record_btn.setEnabled(True)
+        self._set_controls_enabled(True)
+        if self._recorder is not None:
+            self._recording_saved(Stats(error=job.error) if job.error else job.result)
+        elif job.error:
+            self._stats_label.setText("Merge failed.")
+            QMessageBox.critical(self, "Merge failed", job.error)
+        else:
+            self._last_saved_path = job.result
+            self._last_audio_path = None
+            self._open_row_widget.setVisible(True)
+            self._stats_label.setText(f"Saved {Path(job.result).name}")
+        job.deleteLater()
+        if self._closing:
+            self.close()
 
     def _set_record_style(self, recording: bool) -> None:
         self._record_btn.setProperty("recording", recording)
@@ -654,13 +793,22 @@ class MainWindow(QWidget):
             self._folder_btn, self._name_edit, self._timestamp_cb,
         ]
         widgets += list(self._seg_buttons.values())
+        widgets += [box for box, _, _ in self._audio_rows.values()]
+        widgets.append(self._merge_btn)
         for w in widgets:
             w.setEnabled(enabled)
 
     def closeEvent(self, event) -> None:  # noqa: ANN001
+        if self._job is not None:
+            self._closing = True
+            event.ignore()
+            return
         if self._recorder is not None:
-            self._recorder.stop()
-            self._recorder = None
+            self._stop_recording()
+            if self._job is not None:
+                self._closing = True
+                event.ignore()
+                return
         self._clear_region_border()
         self._monitor_flash.clear()
         self._capture_config().save()   # remember settings for next launch

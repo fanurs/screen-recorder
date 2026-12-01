@@ -65,6 +65,14 @@ class Config:
     container: str = "mp4"         # "mp4" or "mkv" — power users edit JSON to switch
     append_timestamp: bool = True  # if True, suffix the base name with the current timestamp
 
+    computer_audio: bool = False
+    microphone: bool = False
+
+    def output_files(self, video: str) -> list[str]:
+        if self.computer_audio or self.microphone:
+            return [video, os.path.splitext(video)[0] + ".wav"]
+        return [video]
+
     def __post_init__(self) -> None:
         if not self.output_dir:
             self.output_dir = default_output_dir()
@@ -113,7 +121,7 @@ class Config:
         # off, the user picked an exact name — preserve it and let the caller
         # decide whether to overwrite.
         if self.append_timestamp:
-            path = _collision_free(path, exists)
+            path = _collision_free(path, lambda video: any(exists(p) for p in self.output_files(video)))
         return path
 
 
